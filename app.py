@@ -2768,6 +2768,7 @@ with tab_training:
         "W-MPT05-2 (S1 - LD)",
         "W-MPT05-3 (S1 - LD)",
         "W-MPT05-S0-01 (S0 - LD)",
+        "W-MPT05-S0-02 (S0 - LD)",
         "W-MPT05-BA (S1 - LD-BA)",
         "W-MPT05-C (C - LD-C)",
     ]
