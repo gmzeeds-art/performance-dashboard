@@ -788,6 +788,9 @@ def compute_daily_comp_maps(daily_files):
                     elif "MPT05-S1-W0" in acc_k or "MPT05-S1-W2" in acc_k:
                         tl_val = "W-MPT05" if p_cat == "LD" else "MPT05-TL-001"
                         buck_val = "S1"
+                    elif "MPT05-S0-02" in acc_k or "S0-02" in acc_k:
+                        tl_val = "W-MPT05-S0-02"
+                        buck_val = "S0"
                     elif "MPT05-S0" in acc_k:
                         tl_val = "W-MPT05-S0-01"
                         buck_val = "S0"
