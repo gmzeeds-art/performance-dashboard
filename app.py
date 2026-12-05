@@ -5,6 +5,7 @@ import subprocess
 import io
 import json
 import hashlib
+import calendar
 from datetime import datetime
 import pandas as pd
 import streamlit as st
@@ -290,7 +291,7 @@ def translate_columns(df):
                 new_cols[c] = c
     return df.rename(columns=new_cols)
 
-def display_full_table(df_input, fit_content=False):
+def display_full_table(df_input, fit_content=False, highlight=True):
     df = df_input.data if hasattr(df_input, "data") else df_input
 
     container_css = "display: inline-block; width: auto; max-width: 100%;" if fit_content else "width: 100%;"
@@ -317,9 +318,9 @@ def display_full_table(df_input, fit_content=False):
     
     for idx, row in df.iterrows():
         row_str = " ".join([str(v) for v in row.values]).upper()
-        is_mpt05 = "MPT05" in row_str
+        is_mpt05 = highlight and "MPT05" in row_str
         is_resign = "RESIGN" in row_str
-        is_wl = "WL" in row_str or "WARNING" in row_str
+        is_wl = highlight and ("WL" in row_str or "WARNING" in row_str)
 
         if is_wl:
             row_style = "background-color: #fee2e2; font-weight: 700; color: #991b1b;"
@@ -864,6 +865,27 @@ def process_department_weekly_data(file_list):
         except Exception:
             pass
     return pd.DataFrame(records)
+
+@heavy
+def diagnose_department_files(file_list):
+    """Nama Departemen (tim) milik MPT05 di file Bulanan/Mingguan yang TIDAK cocok dengan master -> tim tidak muncul."""
+    unmatched, present = set(), set()
+    for f in file_list:
+        try:
+            df = _read_excel_raw(f, _mtime(f))
+            if "Departemen" not in df.columns: continue
+            proj_hint = "SK" if "SK" in os.path.basename(f).upper() else "LD"
+            for tl_raw, bucket_raw in zip(df["Departemen"].tolist(), df.get("Kelompok", pd.Series([""] * len(df))).tolist()):
+                tl_raw = str(tl_raw).strip(); bucket_raw = str(bucket_raw).strip()
+                if not tl_raw or tl_raw.upper() == "TOTAL": continue
+                is_comp, _ = get_master_status(tl_raw, bucket_raw, proj_hint)
+                if is_comp == "Ya":
+                    present.add((normalize_clean(tl_raw), normalize_clean(bucket_raw)))
+                elif "MPT05" in tl_raw.upper():
+                    unmatched.add((tl_raw, bucket_raw, proj_hint))
+        except Exception:
+            pass
+    return sorted(unmatched), present
 
 @heavy
 def process_agent_performance_data(mtd_agent_files, daily_files):
@@ -1583,6 +1605,8 @@ def compute_agent_bonus_summary(bonus_days):
     return agent_bonus_accumulator, agent_daily_logs
 
 
+WEEKLY_DIV_ORDER = {("SK", "S1"): 0, ("SK", "D0"): 1, ("LD", "S1"): 2, ("LD-BA", "S1"): 3, ("LD", "S0"): 4, ("LD-C", "C"): 5}
+
 @heavy
 def compute_weekly_bonus_raw(weekly_days_valid):
     """Agregasi weekly bonus (di-cache lintas rerun)."""
@@ -1661,6 +1685,46 @@ def compute_weekly_bonus_raw(weekly_days_valid):
             for t_n, _ in lst_sorted[:1]:
                 wk_eligible_tls.add((p_d, b_d, t_n))
 
+    # --- Tabel Performance Team Leader untuk periode weekly terpilih (sumber: file harian DailyRawdata_absen) ---
+    wk_tl_meta = {}
+    for ag_k, meta in weekly_agent_accum.items():
+        tm = wk_tl_meta.setdefault((meta["Project"], meta["Bucket"], meta["Nama TL"]), {"perush": meta["Perusahaan"], "n": 0})
+        tm["n"] += 1
+
+    weekly_tl_rows = []
+    for (p_d, b_d), lst in wk_tls_by_div.items():
+        lst_sorted = sorted(lst, key=lambda x: x[1], reverse=True)
+        prev_rate = None
+        for i_t, (tl_d, rate_t) in enumerate(lst_sorted):
+            vals = wk_tl_accum[(p_d, b_d, tl_d)]
+            if prev_rate is None:
+                gap_pct, gap_amt = "-", "-"
+            else:
+                diff = prev_rate - rate_t
+                if diff > 0 and vals["pen"] > 0:
+                    gap_pct = f"+{diff:.2f}%"
+                    gap_amt = f"-{format_num((diff / 100.0) * vals['pen'], is_currency=True)}"
+                else:
+                    gap_pct, gap_amt = "0.00%", "-"
+            prev_rate = rate_t
+            weekly_tl_rows.append({
+                "_div_ord": WEEKLY_DIV_ORDER.get((p_d, b_d), 99),
+                "_rate_num": rate_t,
+                "Rank": f"#{i_t + 1}",
+                "Project": p_d,
+                "Bucket": b_d,
+                "Nama TL": tl_d,
+                "Perusahaan": wk_tl_meta.get((p_d, b_d, tl_d), {}).get("perush", ""),
+                "Total Agent Hadir": wk_tl_meta.get((p_d, b_d, tl_d), {}).get("n", 0),
+                "Total Penambahan (Periode)": format_num(vals["pen"], is_currency=True),
+                "Total Penerimaan (Periode)": format_num(vals["rec"], is_currency=True),
+                "Recovery Rate (Periode)": f"{rate_t:.2f}%",
+                "Gap": gap_pct,
+                "Gap Amount": gap_amt,
+                "Status Tim": "Eligible" if (p_d, b_d, tl_d) in wk_eligible_tls else "Ineligible",
+            })
+    weekly_tl_rows.sort(key=lambda r: (r["_div_ord"], -r["_rate_num"]))
+
     wk_ag_list = []
     for ag_k, meta in weekly_agent_accum.items():
         rate_a = (meta["rec"] / meta["pen"] * 100.0) if meta["pen"] > 0 else 0.0
@@ -1702,7 +1766,90 @@ def compute_weekly_bonus_raw(weekly_days_valid):
                 "Total Hari Kerja": f"{hari_kerja_w} Hari",
                 "Weekly Status": status_w,
             })
-    return weekly_agent_accum, eligible_weekly_rows
+    return weekly_agent_accum, eligible_weekly_rows, weekly_tl_rows
+
+
+@heavy
+def compute_daily_agent_matrix(day_keys):
+    """Recovery rate harian per agen MPT05 (kolom Tgl 1..N) + ranking interval kumulatif bulan berjalan."""
+    per_agent = {}   # ag_key -> {"meta": {...}, "days": {day: [pen, rec]}}
+    for d_key in day_keys:
+        dfs = []
+        for fp in daily_absen_files_dict.get(d_key, []):
+            dfx = read_excel_standard(fp)
+            if not dfx.empty: dfs.append(dfx)
+        if not dfs: continue
+        df_d = pd.concat(dfs, ignore_index=True)
+        n_d = len(df_d)
+        col_id = df_d["Nama Pengguna"].tolist() if "Nama Pengguna" in df_d.columns else [""] * n_d
+        col_nm = df_d["Nama"].tolist() if "Nama" in df_d.columns else [""] * n_d
+        col_src = df_d["_source_project"].tolist() if "_source_project" in df_d.columns else ["SK"] * n_d
+        col_pen = df_d["Total Penambahan Hari Ini"].tolist()
+        col_rec = df_d["Total Penerimaan Hari Ini"].tolist()
+
+        for id_v, nm_v, src_v, pen_v, rec_v in zip(col_id, col_nm, col_src, col_pen, col_rec):
+            id_raw = normalize_clean(id_v)
+            nm_raw = normalize_clean(nm_v)
+            acc_k = id_raw if id_raw else nm_raw
+            if not acc_k: continue
+            p_cat = "SK" if "SK" in str(src_v) else "LD"
+            k_info = karyawan_dict.get((acc_k, p_cat)) or karyawan_dict.get((nm_raw, p_cat)) or {}
+            tl_v = k_info.get("Nama TL", "Unknown")
+            b_v = k_info.get("Bucket", "Unknown")
+            p_v = k_info.get("Project", src_v)
+            is_c, perush_m = get_master_status(tl_v, b_v, p_v)
+            if is_c != "Ya": continue
+
+            ag_id = k_info.get("ID_Akun_Resmi", str(id_v).strip())
+            ag_key = (ag_id, p_v, b_v)
+            ent = per_agent.get(ag_key)
+            if ent is None:
+                ent = {"meta": {
+                    "Project": p_v, "Bucket": b_v, "Nama TL": tl_v, "ID Agent": ag_id,
+                    "Nama Pengguna": k_info.get("Nama_Orang_Resmi", str(nm_v).strip()),
+                    "Status Kerja": k_info.get("Status Kerja", "Aktif"),
+                    "mpt05": ("MPT05" in str(tl_v).upper()) or ("MPT05" in str(perush_m).upper()) or ("MPT05" in str(ag_id).upper()),
+                }, "days": {}}
+                per_agent[ag_key] = ent
+            cell = ent["days"].setdefault(d_key, [0.0, 0.0])
+            cell[0] += float(pen_v); cell[1] += float(rec_v)
+
+    # Ranking interval: kumulatif bulan berjalan, dibandingkan dengan SEMUA agen kompetisi di divisi yang sama
+    div_rates = {}
+    totals = {}
+    for ag_key, ent in per_agent.items():
+        tp = sum(v[0] for v in ent["days"].values()); tr = sum(v[1] for v in ent["days"].values())
+        totals[ag_key] = (tp, tr)
+        if tp > 0:
+            div_rates.setdefault((ent["meta"]["Project"], ent["meta"]["Bucket"]), []).append((ag_key, tr / tp * 100.0))
+    rank_map = {}
+    for dv, lst in div_rates.items():
+        lst.sort(key=lambda x: x[1], reverse=True)
+        for i_r, (ag_key, _) in enumerate(lst):
+            rank_map[ag_key] = (i_r + 1, len(lst))
+
+    rows = []
+    for ag_key, ent in per_agent.items():
+        m = ent["meta"]
+        if not m["mpt05"]: continue
+        tp, tr = totals[ag_key]
+        rate = (tr / tp * 100.0) if tp > 0 else 0.0
+        rk = rank_map.get(ag_key)
+        row = {
+            "_div_ord": WEEKLY_DIV_ORDER.get((m["Project"], m["Bucket"]), 99),
+            "_rate_num": rate,
+            "Ranking Interval": get_ranking_interval(rk[0], rk[1]) if rk else "-",
+            "Project": m["Project"], "Bucket": m["Bucket"], "Nama TL": m["Nama TL"],
+            "ID Agent": m["ID Agent"], "Nama Pengguna": m["Nama Pengguna"],
+            "Status Kerja": m["Status Kerja"],
+            "Hari Kerja": f"{len(ent['days'])} Hari",
+            "Recovery Rate": f"{rate:.2f}%",
+        }
+        for d_k, (pp, rr) in ent["days"].items():
+            row[f"Tgl {d_k}"] = f"{(rr / pp * 100.0):.2f}%" if pp > 0 else "0.00%"
+        rows.append(row)
+    rows.sort(key=lambda r: (r["_div_ord"], -r["_rate_num"]))
+    return rows
 
 
 @heavy
@@ -1773,10 +1920,11 @@ def build_daily_master_agents(selected_day_key):
     return pd.DataFrame(agent_daily_rows)
 
 
-tab_summary_weekly, tab_team_perf, tab_daily_perf, tab_agent_senior, tab_agent_junior, tab_agent_comp, tab_training, tab_productivity, tab_wl, tab_track_agent, tab_track_tl, tab_track_comp, tab_template = st.tabs([
+MAIN_TAB_LABELS = [
     "Summary Weekly & Monthly",
     "Team Performance",
     "Daily Performance",
+    "Daily Performance Agents",
     "Performance Agent (>7 Hari Kerja)",
     "Performance Agent (<=7 Hari Kerja)",
     "Komposisi Agent (Baru vs Lama)",
@@ -1787,9 +1935,42 @@ tab_summary_weekly, tab_team_perf, tab_daily_perf, tab_agent_senior, tab_agent_j
     "Track Record Performance TL",
     "Track Record Performance Gabungan",
     "Template Penagihan",
-])
+]
+(tab_summary_weekly, tab_team_perf, tab_daily_perf, tab_daily_agents, tab_agent_senior, tab_agent_junior,
+ tab_agent_comp, tab_training, tab_productivity, tab_wl, tab_track_agent, tab_track_tl, tab_track_comp,
+ tab_template) = MAIN_TAB_LABELS
 
-with tab_summary_weekly:
+# Menu utama ala tab, TETAPI hanya isi menu yang dipilih yang dijalankan (jauh lebih ringan
+# daripada st.tabs yang mengeksekusi seluruh tab pada setiap interaksi).
+st.markdown("""
+<style>
+div[data-testid="stRadio"][class*="st-key-main_menu"] div[role="radiogroup"]{gap:0.15rem 0.35rem;flex-wrap:wrap;border-bottom:1px solid #e2e8f0;padding-bottom:0.35rem;}
+div[class*="st-key-main_menu"] label{padding:6px 12px;border-radius:8px 8px 0 0;cursor:pointer;}
+div[class*="st-key-main_menu"] label > div:first-child{display:none;}
+div[class*="st-key-main_menu"] label:has(input:checked){background:#0f172a;}
+div[class*="st-key-main_menu"] label:has(input:checked) p{color:#ffffff !important;font-weight:700;}
+</style>
+""", unsafe_allow_html=True)
+ACTIVE_TAB = st.radio("Menu", MAIN_TAB_LABELS, horizontal=True, key="main_menu", label_visibility="collapsed")
+
+# Hari-hari yang punya file harian (bulan berjalan) + jumlah hari dalam bulan tsb (untuk kolom Tgl 1..akhir)
+sorted_day_keys_all = sorted(k for k in daily_absen_files_dict.keys() if isinstance(k, int))
+
+def _month_total_days():
+    try:
+        absen_base = os.path.join(RAWDATA_DIR, "DailyRawdata_absen")
+        nums = [int(m.group(1)) for d in os.listdir(absen_base)
+                if os.path.isdir(os.path.join(absen_base, d)) for m in [re.match(r"^(\d+)", d)] if m]
+        month_n = max(nums)
+        today = datetime.now()
+        year_n = today.year if month_n <= today.month else today.year - 1
+        return calendar.monthrange(year_n, month_n)[1]
+    except Exception:
+        return 31
+
+month_total_days = _month_total_days()
+
+if ACTIVE_TAB == tab_summary_weekly:
     if not weekly_dict:
         st.info("Belum ada file di dalam folder `rawdata/Bulanan/` atau `rawdata/Mingguan/`.")
     else:
@@ -1805,6 +1986,25 @@ with tab_summary_weekly:
         if not weekly_processed:
             st.warning("Tidak ditemukan data kompetisi pada folder `Bulanan` maupun `Mingguan`.")
         else:
+            # Diagnosa: tim MPT05 di master yang belum muncul di file Monthly (mis. tim baru / nama Departemen berbeda)
+            try:
+                _unm, _pres = diagnose_department_files(tuple(weekly_dict.get("Monthly", [])))
+                _missing = []
+                if df_master is not None and not df_master.empty:
+                    for _, _mr in df_master.iterrows():
+                        if "MPT05" in str(_mr.get("Perusahaan", "")).upper() or "MPT05" in str(_mr.get("Nama TL", "")).upper():
+                            if (normalize_clean(_mr.get("Nama TL", "")), normalize_clean(_mr.get("Bucket", ""))) not in _pres:
+                                _missing.append(f"{_mr.get('Nama TL', '')} ({_mr.get('Bucket', '')} - {_mr.get('Project', '')})")
+                if _missing or _unm:
+                    with st.expander("ℹ️ Tim MPT05 yang belum tampil di Summary (klik untuk detail)", expanded=bool(_unm)):
+                        if _missing:
+                            st.write("Ada di data_karyawan (sheet master) tetapi **belum ada barisnya** di file `Bulanan` (tim baru / belum ada data bulan ini): " + ", ".join(_missing))
+                        if _unm:
+                            st.write("Ada di file `Bulanan` tetapi **namanya tidak cocok** dengan master (cek ejaan Nama TL / Bucket / Project): " +
+                                     ", ".join(f"{a} (bucket {b}, {c})" for a, b, c in _unm))
+            except Exception:
+                pass
+
             sum_sub_tabs = st.tabs([label for label, _, _ in TARGET_BUCKETS])
 
             def render_summary_three_rows_block(b_filt, p_filt, title_header=None):
@@ -2067,7 +2267,7 @@ with tab_summary_weekly:
                                 title_header=f"Project (项目): {p_div} &nbsp;|&nbsp; Bucket (阶段): {b_div}"
                             )
 
-with tab_team_perf:
+if ACTIVE_TAB == tab_team_perf:
     st.caption("Team Performance (团队绩效排行榜) — Performa Bulanan & Harian Seluruh Bucket Tanpa Pemisahan Tab")
 
     df_monthly_team_all = weekly_processed.get("Monthly", pd.DataFrame()) if "weekly_processed" in locals() and weekly_processed else pd.DataFrame()
@@ -2193,7 +2393,7 @@ with tab_team_perf:
 
             st.write("")
 
-with tab_daily_perf:
+if ACTIVE_TAB == tab_daily_perf:
     st.markdown("### ⚡ **Daily Performance & MPT05 Incentive Management**")
     st.caption("Pilih file harian tanggal untuk memantau performa harian Team Leader, evaluasi bonus harian agen MPT05, serta 3 sub-menu bonus khusus.")
 
@@ -2564,7 +2764,17 @@ with tab_daily_perf:
                 if not weekly_days_valid:
                     st.info(f"Belum ada data harian untuk periode {sel_wk_label} di folder absensi bulan berjalan.")
                 else:
-                    weekly_agent_accum, eligible_weekly_rows = compute_weekly_bonus_raw(tuple(weekly_days_valid))
+                    weekly_agent_accum, eligible_weekly_rows, weekly_tl_rows = compute_weekly_bonus_raw(tuple(weekly_days_valid))
+
+                    # --- Tabel Performance Team Leader (periode weekly terpilih) ---
+                    st.markdown(f"#### 🏢 Performance Team Leader — {sel_wk_label}")
+                    st.caption(f"Akumulasi file harian tanggal {min(weekly_days_valid)} s/d {max(weekly_days_valid)} (hanya agen yang masuk kompetisi). Rank dihitung per divisi (Project + Bucket).")
+                    if weekly_tl_rows:
+                        df_wk_tl = pd.DataFrame(weekly_tl_rows).drop(columns=["_div_ord", "_rate_num"], errors="ignore")
+                        display_full_table(translate_columns(df_wk_tl))
+                    else:
+                        st.info(f"Belum ada data Team Leader untuk {sel_wk_label}.")
+                    st.markdown(f"#### 👤 Weekly Bonus Agents — {sel_wk_label}")
 
                     df_weekly_res = pd.DataFrame(eligible_weekly_rows)
                     if df_weekly_res.empty:
@@ -2609,7 +2819,36 @@ with tab_daily_perf:
                                     df_wk_div = df_wk_div[[c for c in wk_cols if c in df_wk_div.columns]]
                                     display_full_table(translate_columns(df_wk_div))
 
-with tab_agent_senior:
+if ACTIVE_TAB == tab_daily_agents:
+    st.markdown("### 📅 **Daily Performance Agents MPT05 (Tgl 1 s/d Akhir Bulan)**")
+    st.caption("Recovery Rate harian per agen MPT05, diambil dari file harian di `rawdata/DailyRawdata_absen/` bulan berjalan. "
+               "Ranking Interval, Hari Kerja & Recovery Rate = akumulasi dari tanggal 1 s/d file terakhir. Tanda “-” = agen tidak ada di file hari itu.")
+    if not sorted_day_keys_all:
+        st.info("Folder `rawdata/DailyRawdata_absen/` belum memiliki berkas harian bulan berjalan.")
+    else:
+        agent_matrix_rows = compute_daily_agent_matrix(tuple(sorted_day_keys_all))
+        if not agent_matrix_rows:
+            st.info("Belum ada data agen MPT05 pada file harian bulan berjalan.")
+        else:
+            df_dam = pd.DataFrame(agent_matrix_rows).drop(columns=["_div_ord", "_rate_num"], errors="ignore")
+            div_opts = ["Semua Divisi"] + [lbl for lbl, b_, p_ in TARGET_BUCKETS if b_]
+            sel_div_dam = st.selectbox("Filter Divisi:", div_opts, key="sel_daily_agents_div")
+            if sel_div_dam != "Semua Divisi":
+                _b, _p = [(b_, p_) for lbl, b_, p_ in TARGET_BUCKETS if lbl == sel_div_dam][0]
+                df_dam = df_dam[(df_dam["Bucket"] == _b) & (df_dam["Project"] == _p)]
+            base_cols = ["Ranking Interval", "Project", "Bucket", "Nama TL", "ID Agent", "Nama Pengguna",
+                         "Status Kerja", "Hari Kerja", "Recovery Rate"]
+            n_cols = max(month_total_days, max(sorted_day_keys_all))
+            day_cols = [f"Tgl {d}" for d in range(1, n_cols + 1)]
+            for c in day_cols:
+                if c not in df_dam.columns: df_dam[c] = "-"
+            df_dam[day_cols] = df_dam[day_cols].fillna("-")
+            df_show = pd.concat([translate_columns(df_dam[base_cols].reset_index(drop=True)),
+                                 df_dam[day_cols].reset_index(drop=True)], axis=1)
+            st.caption(f"{len(df_show)} agen MPT05 · {len(sorted_day_keys_all)} hari data (Tgl {min(sorted_day_keys_all)}–{max(sorted_day_keys_all)}).")
+            display_full_table(df_show, highlight=False)
+
+if ACTIVE_TAB == tab_agent_senior:
     st.caption("Performance Agent (>7 Hari Kerja) — Akumulasi MTD + Daily, Berkompetisi Penuh (出勤天数 > 7天坐席排行榜)")
     if df_agents_processed.empty:
         st.info("Belum ada data agen.")
@@ -2620,7 +2859,7 @@ with tab_agent_senior:
         ].copy()
         render_agent_bucket_tabs(df_senior)
 
-with tab_agent_junior:
+if ACTIVE_TAB == tab_agent_junior:
     st.caption("Performance Agent (<=7 Hari Kerja) — Masa Percobaan / Agen Baru (出勤天数 <= 7天坐席排行榜)")
     if df_agents_processed.empty:
         st.info("Belum ada data agen.")
@@ -2630,7 +2869,7 @@ with tab_agent_junior:
         ].copy()
         render_agent_bucket_tabs(df_junior)
 
-with tab_agent_comp:
+if ACTIVE_TAB == tab_agent_comp:
     st.markdown("### 👥 **Komposisi Agent per Team (Khusus Tim Berkompetisi & Agent Aktif)**")
     st.caption("Hanya menghitung agen AKTIF. Menampilkan persentase Baru vs Lama dan sebaran ranking interval perorangan (Top 30%, Middle 30-70%, Bottom 30%).")
 
@@ -2738,7 +2977,7 @@ with tab_agent_comp:
             df_d_view["Recovery Rate (%)"] = df_d_view["Recovery Rate (%)"].apply(lambda v: f"{v:.2f}%")
             display_full_table(translate_columns(df_d_view))
 
-with tab_training:
+if ACTIVE_TAB == tab_training:
     st.markdown("### 📅 **Schedule Training Team Leader ke Agent (Khusus MPT05)**")
     st.caption("Jadwal dan topik pembahasan training internal MPT05. Dilengkapi proteksi password untuk edit/tambah jadwal.")
 
@@ -2862,7 +3101,7 @@ with tab_training:
     df_tr_view.insert(0, "No", range(1, len(df_tr_view) + 1))
     display_full_table(translate_columns(df_tr_view))
 
-with tab_productivity:
+if ACTIVE_TAB == tab_productivity:
     st.markdown("### 🎯 **Produktivitas Harian Agen MPT05 (Agent Daily Productivity)**")
     st.caption("Monitoring performa operasional dan pencapaian target harian agen MPT05 dari data daily terbaru.")
 
@@ -3090,7 +3329,7 @@ with tab_productivity:
                     html_tbl.append('</tbody></table></div>')
                     st.markdown("".join(html_tbl), unsafe_allow_html=True)
 
-with tab_wl:
+if ACTIVE_TAB == tab_wl:
     st.caption("Daftar Warning Letter untuk Agen dan Team Leader (警告信名单). Agen: Bottom 30% per periode mingguan begitu file tersedia. TL: evaluasi 2 mingguan (1-7 & 8-14, lalu 15-21 & 22-akhir bulan).")
     if not wl_dict:
         st.info("Belum ada file mingguan di folder `rawdata/WarningLetter/` (contoh: `1-7-SK.xlsx`, `8-14-LD.xlsx`, `15-21-SK.xlsx`).")
@@ -3196,17 +3435,18 @@ with tab_wl:
                         for b_item in b_list:
                             render_wl_tables(ag_p[ag_p["Bucket"] == b_item] if not ag_p.empty else pd.DataFrame(), tl_p[tl_p["Bucket"] == b_item] if not tl_p.empty else pd.DataFrame(), f"Project: {p_item} | Bucket: {b_item}")
 
-all_period_records = {}
-for p_code in sorted(track_agent_dict.keys()):
-    df_p_proc = process_agent_performance_data(track_agent_dict[p_code], [])
-    if not df_p_proc.empty:
-        all_period_records[f"Bln {p_code[:2]}"] = df_p_proc[df_p_proc["Apakah Ikut Berkompetisi"] == "Ya"].copy()
+if ACTIVE_TAB in (tab_track_agent, tab_track_tl, tab_track_comp):
+    all_period_records = {}
+    for p_code in sorted(track_agent_dict.keys()):
+        df_p_proc = process_agent_performance_data(track_agent_dict[p_code], [])
+        if not df_p_proc.empty:
+            all_period_records[f"Bln {p_code[:2]}"] = df_p_proc[df_p_proc["Apakah Ikut Berkompetisi"] == "Ya"].copy()
 
-if not df_agents_processed.empty:
-    cur_m_str = datetime.now().strftime("%m")
-    all_period_records[f"Bln {cur_m_str} (MTD)"] = df_agents_processed[df_agents_processed["Apakah Ikut Berkompetisi"] == "Ya"].copy()
+    if not df_agents_processed.empty:
+        cur_m_str = datetime.now().strftime("%m")
+        all_period_records[f"Bln {cur_m_str} (MTD)"] = df_agents_processed[df_agents_processed["Apakah Ikut Berkompetisi"] == "Ya"].copy()
 
-with tab_track_agent:
+if ACTIVE_TAB == tab_track_agent:
     st.caption("Memantau rekam jejak historis agen MPT05 lintas bulan dari folder `rawdata/TrackRecordAgent/` + MTD Berjalan.")
     if not all_period_records:
         st.info("Belum ada data historis di folder `rawdata/TrackRecordAgent/`.")
@@ -3277,7 +3517,7 @@ with tab_track_agent:
             df_hist_ag.drop(columns=["_is_resign", "_order_val", "_avg_sort"], inplace=True)
             display_full_table(translate_columns(df_hist_ag))
 
-with tab_track_tl:
+if ACTIVE_TAB == tab_track_tl:
     st.caption("Memantau rekam jejak kinerja seluruh Team Leader MPT05 lintas bulan dari folder `rawdata/Bulanan/`.")
     if not all_bulanan_dict:
         st.info("Belum ada data bulanan di folder `rawdata/Bulanan/`.")
@@ -3347,7 +3587,7 @@ with tab_track_tl:
             df_hist_tl.drop(columns=["_order_val", "_avg_sort"], inplace=True)
             display_full_table(translate_columns(df_hist_tl))
 
-with tab_track_comp:
+if ACTIVE_TAB == tab_track_comp:
     st.caption("Perbandingan Recovery Rate dan Ranking antar Perusahaan bersebelahan lintas bulan (Bulan Final + MTD Berjalan + Daily).")
     
     comp_period_data = {}
@@ -3429,7 +3669,7 @@ with tab_track_comp:
                             display_full_table(translate_columns(tbl_comp))
             st.write("")
 
-with tab_template:
+if ACTIVE_TAB == tab_template:
     TEMPLATE_FILE = os.path.join(BASE_DIR, "template_penagihan.json")
     TEMPLATE_PASSWORD = "mpt05template"
 
