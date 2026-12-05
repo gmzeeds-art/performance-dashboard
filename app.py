@@ -828,6 +828,24 @@ def compute_daily_comp_maps(daily_files):
 
 daily_comp_map, daily_tl_map = compute_daily_comp_maps(daily_files)
 
+def add_daily_only_teams(df_m):
+    """Tim yang sudah ada di file harian (workStatistics) tetapi belum ada di file Bulanan (mis. tim baru)
+    ditambahkan dengan nilai bulanan 0, supaya tetap tampil di Summary/Team Performance."""
+    if df_m is None or df_m.empty:
+        return df_m
+    have = set(zip(df_m["Project"].map(normalize_clean), df_m["Bucket"].map(normalize_clean), df_m["Nama TL"].map(normalize_clean)))
+    extra = []
+    for (p_k, b_k, tl_k), _v in daily_tl_map.items():
+        if (normalize_clean(p_k), normalize_clean(b_k), normalize_clean(tl_k)) in have:
+            continue
+        is_c, perush = get_master_status(tl_k, b_k, p_k)
+        if is_c == "Ya":
+            extra.append({"Project": p_k, "Bucket": b_k, "Nama TL": tl_k, "Perusahaan": perush,
+                          "Total Penambahan": 0.0, "Total Penerimaan": 0.0})
+    if extra:
+        return pd.concat([df_m, pd.DataFrame(extra)], ignore_index=True)
+    return df_m
+
 
 @heavy
 def process_department_weekly_data(file_list):
@@ -1981,6 +1999,8 @@ if ACTIVE_TAB == tab_summary_weekly:
         for p_label in available_periods:
             df_w_proc = process_department_weekly_data(weekly_dict[p_label])
             if not df_w_proc.empty:
+                if p_label == "Monthly":
+                    df_w_proc = add_daily_only_teams(df_w_proc)
                 weekly_processed[p_label] = df_w_proc
 
         if not weekly_processed:
@@ -2272,7 +2292,7 @@ if ACTIVE_TAB == tab_team_perf:
 
     df_monthly_team_all = weekly_processed.get("Monthly", pd.DataFrame()) if "weekly_processed" in locals() and weekly_processed else pd.DataFrame()
     if df_monthly_team_all.empty and "Monthly" in weekly_dict:
-        df_monthly_team_all = process_department_weekly_data(weekly_dict["Monthly"])
+        df_monthly_team_all = add_daily_only_teams(process_department_weekly_data(weekly_dict["Monthly"]))
 
     if df_monthly_team_all.empty:
         st.info("Belum ada data bulanan di folder `rawdata/Bulanan/`.")
