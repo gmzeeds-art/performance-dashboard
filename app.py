@@ -187,6 +187,161 @@ def heavy(fn):
     wrapper.__name__ = fn.__name__
     return wrapper
 
+
+# =========================================================
+# PENYIMPANAN PERMANEN (target productivity, jadwal training, template penagihan)
+# Streamlit Cloud TIDAK punya disk permanen: file yang ditulis saat app berjalan hilang setiap
+# restart / redeploy / push GitHub. Karena itu data isian disimpan ke branch khusus di GitHub
+# (default: branch "app-data") lewat GitHub API. Branch ini bukan branch yang dideploy, jadi
+# menyimpan data TIDAK memicu redeploy. Tanpa konfigurasi, data disimpan lokal saja (sementara).
+# =========================================================
+import base64
+import urllib.request
+import urllib.error
+import urllib.parse
+
+def _gh_conf():
+    cfg = {}
+    try:
+        sec = st.secrets.get("github", None)
+        if sec: cfg = {k: str(sec[k]) for k in sec.keys()}
+    except Exception:
+        cfg = {}
+    token = cfg.get("token") or os.environ.get("GITHUB_TOKEN", "")
+    repo = cfg.get("repo") or os.environ.get("GITHUB_REPO", "")
+    if not token or not repo:
+        return None
+    return {
+        "token": token, "repo": repo,
+        "branch": cfg.get("branch") or os.environ.get("GITHUB_DATA_BRANCH", "app-data"),
+        "folder": (cfg.get("folder") or "appdata").strip("/"),
+        "api": (cfg.get("api_url") or os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/"),
+    }
+
+def _gh_call(cfg, method, path, body=None, timeout=15):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(cfg["api"] + path, data=data, method=method, headers={
+        "Authorization": f"Bearer {cfg['token']}", "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "mpt05-performance-dashboard",
+        "Content-Type": "application/json",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8") or "{}"
+            return resp.status, json.loads(raw)
+    except urllib.error.HTTPError as e:
+        try: payload = json.loads(e.read().decode("utf-8") or "{}")
+        except Exception: payload = {}
+        return e.code, payload
+    except Exception as e:
+        return 0, {"message": str(e)}
+
+def _gh_file_path(cfg, name):
+    return f"/repos/{cfg['repo']}/contents/{cfg['folder']}/{urllib.parse.quote(name)}"
+
+@st.cache_data(ttl=20, show_spinner=False)
+def _gh_read_cached(cfg_tuple, name):
+    cfg = dict(cfg_tuple)
+    code, payload = _gh_call(cfg, "GET", _gh_file_path(cfg, name) + "?ref=" + urllib.parse.quote(cfg["branch"]))
+    if code == 200 and isinstance(payload, dict) and "content" in payload:
+        try:
+            return ("ok", json.loads(base64.b64decode(payload["content"]).decode("utf-8")))
+        except Exception as e:
+            return ("error", f"Isi file {name} di GitHub tidak valid: {e}")
+    if code == 404:
+        return ("missing", None)
+    return ("error", f"GitHub HTTP {code}: {payload.get('message', '')}")
+
+def _gh_ensure_branch(cfg):
+    code, _ = _gh_call(cfg, "GET", f"/repos/{cfg['repo']}/git/ref/heads/{urllib.parse.quote(cfg['branch'])}")
+    if code == 200: return True, ""
+    code, repo_info = _gh_call(cfg, "GET", f"/repos/{cfg['repo']}")
+    if code != 200: return False, f"Repo tidak bisa diakses (HTTP {code}): {repo_info.get('message', '')}"
+    default_branch = repo_info.get("default_branch", "main")
+    code, ref = _gh_call(cfg, "GET", f"/repos/{cfg['repo']}/git/ref/heads/{urllib.parse.quote(default_branch)}")
+    if code != 200: return False, f"Branch {default_branch} tidak ditemukan (HTTP {code})."
+    code, res = _gh_call(cfg, "POST", f"/repos/{cfg['repo']}/git/refs",
+                         {"ref": f"refs/heads/{cfg['branch']}", "sha": ref["object"]["sha"]})
+    if code in (200, 201): return True, ""
+    return False, f"Gagal membuat branch {cfg['branch']} (HTTP {code}): {res.get('message', '')}"
+
+def _gh_write(cfg, name, data):
+    ok, msg = _gh_ensure_branch(cfg)
+    if not ok: return False, msg
+    content = base64.b64encode(json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")).decode("ascii")
+    for _attempt in range(2):
+        code, cur = _gh_call(cfg, "GET", _gh_file_path(cfg, name) + "?ref=" + urllib.parse.quote(cfg["branch"]))
+        body = {"message": f"Update {name} dari dashboard ({datetime.now().strftime('%Y-%m-%d %H:%M')})",
+                "content": content, "branch": cfg["branch"]}
+        if code == 200 and isinstance(cur, dict) and cur.get("sha"): body["sha"] = cur["sha"]
+        code, res = _gh_call(cfg, "PUT", _gh_file_path(cfg, name), body)
+        if code in (200, 201): return True, ""
+        if code not in (409, 422): break
+    return False, f"Gagal menyimpan ke GitHub (HTTP {code}): {res.get('message', '')}"
+
+def store_load(name, default):
+    """Baca data permanen. Urutan: GitHub (branch data) -> file lokal di repo (seed) -> default."""
+    status_map = st.session_state.setdefault("_store_status", {})
+    cfg = _gh_conf()
+    if cfg:
+        status, payload = _gh_read_cached(tuple(sorted(cfg.items())), name)
+        status_map[name] = status
+        if status == "ok":
+            return payload
+    else:
+        status_map[name] = "local"
+    local = os.path.join(BASE_DIR, name)
+    if os.path.exists(local):
+        try:
+            with open(local, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return default
+
+def store_save(name, data):
+    """Simpan data permanen. Return (ok, pesan)."""
+    cfg = _gh_conf()
+    local_ok = True
+    try:
+        with open(os.path.join(BASE_DIR, name), "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+    except Exception:
+        local_ok = False
+    if not cfg:
+        return (local_ok, "Tersimpan SEMENTARA (belum ada penyimpanan permanen GitHub; data hilang saat app restart)." if local_ok
+                else "Gagal menyimpan data.")
+    if st.session_state.get("_store_status", {}).get(name) == "error":
+        return False, "GitHub sedang tidak terjangkau saat data dimuat; simpan dibatalkan agar data lama tidak tertimpa. Coba lagi sebentar lagi."
+    ok, msg = _gh_write(cfg, name, data)
+    if ok: _gh_read_cached.clear()
+    return ok, ("Tersimpan permanen di GitHub." if ok else msg)
+
+def flash(msg, kind="success"):
+    st.session_state["_flash"] = (kind, msg)
+
+def show_flash():
+    item = st.session_state.pop("_flash", None)
+    if item:
+        {"success": st.success, "error": st.error, "warning": st.warning}.get(item[0], st.info)(item[1])
+
+def persist_banner():
+    """Peringatan jika penyimpanan permanen belum aktif / bermasalah."""
+    cfg = _gh_conf()
+    if not cfg:
+        with st.expander("⚠️ Penyimpanan permanen belum aktif — isian akan hilang saat app restart (klik untuk panduan)", expanded=False):
+            st.markdown(
+                "Streamlit Cloud tidak menyimpan file yang ditulis saat app berjalan. Agar isian tetap ada:\n\n"
+                "1. GitHub → **Settings → Developer settings → Fine-grained tokens** → buat token untuk repo dashboard "
+                "dengan izin **Contents: Read and write**.\n"
+                "2. Streamlit Cloud → app → **Settings → Secrets**, tambahkan:\n"
+                '```toml\n[github]\ntoken = "github_pat_xxx"\nrepo = "gmzeeds-art/performance-dashboard"\nbranch = "app-data"\n```\n'
+                "3. Simpan & reboot app. Data disimpan di branch `app-data` (tidak memicu redeploy)."
+            )
+    elif any(v == "error" for v in st.session_state.get("_store_status", {}).values()):
+        st.warning("GitHub tidak terjangkau / token bermasalah. Data yang tampil bisa jadi cadangan lama dan penyimpanan dinonaktifkan sementara.")
+
+
 TARGET_BUCKETS = [
     ("S1 - SK", "S1", "SK"),
     ("D0 - SK", "D0", "SK"),
@@ -219,6 +374,7 @@ HEADER_TRANSLATIONS = {
     "ID Pengguna": "ID Pengguna<br>(用户ID)",
     "Nama Pengguna": "Nama Pengguna<br>(用户名)",
     "Perusahaan": "Perusahaan<br>(公司)",
+    "Total Agent Active": "Total Agent Active<br>(在职坐席数)",
     "Vendor": "Vendor / Perusahaan<br>(机构公司)",
     "Status Kerja": "Status Kerja<br>(工作状态)",
     "Hari Kerja": "Hari Kerja<br>(出勤天数)",
@@ -751,6 +907,18 @@ def get_master_status(tl, bucket, project):
 def get_master_project(tl, bucket, project):
     """Project resmi dari master (SK / LD / LD-BA / LD-C) untuk TL + bucket tsb."""
     return _master_match(tl, bucket, project)[2]
+
+# Jumlah agent aktif (Status Kerja = Aktif di data_karyawan) per (project master, bucket, perusahaan master)
+ACTIVE_AGENT_COUNTS = {}
+_seen_infos = set()
+for _info in karyawan_dict.values():
+    if id(_info) in _seen_infos: continue
+    _seen_infos.add(id(_info))
+    if _info.get("Status Kerja") != "Aktif": continue
+    _is_c, _perush, _m_proj = _master_match(_info.get("Nama TL", ""), _info.get("Bucket", ""), _info.get("Project", ""))
+    if _is_c != "Ya": continue
+    _k = (normalize_clean(_m_proj), normalize_clean(_info.get("Bucket", "")), _perush)
+    ACTIVE_AGENT_COUNTS[_k] = ACTIVE_AGENT_COUNTS.get(_k, 0) + 1
 
 @heavy
 def compute_daily_comp_maps(daily_files):
@@ -1788,6 +1956,77 @@ def compute_weekly_bonus_raw(weekly_days_valid):
 
 
 @heavy
+def compute_productivity_rows(daily_file_list):
+    daily_dfs_prod = []
+    for f in daily_file_list:
+        try:
+            df_temp = _read_excel_raw(f, _mtime(f)).copy()
+            fname = os.path.basename(f).upper()
+            df_temp["_source_project"] = "SK" if "SK" in fname else "LD"
+            daily_dfs_prod.append(df_temp)
+        except Exception:
+            pass
+    if not daily_dfs_prod:
+        return None
+    df_daily_raw = pd.concat(daily_dfs_prod, ignore_index=True)
+    agent_productivity_list = []
+    for _, r in df_daily_raw.iterrows():
+        id_raw = str(r.get("Nama Pengguna", "")).strip()
+        nm_raw = str(r.get("Nama", "")).strip()
+        proj_src = r.get("_source_project", "")
+        p_cat = "SK" if "SK" in proj_src else "LD"
+
+        id_clean = normalize_clean(id_raw)
+        nm_clean = normalize_clean(nm_raw)
+
+        k_info = karyawan_dict.get((id_clean, p_cat)) or karyawan_dict.get((nm_clean, p_cat)) or karyawan_dict.get((id_clean, proj_src)) or {}
+        tl_name = k_info.get("Nama TL", "Unknown")
+        bucket_name = k_info.get("Bucket", "Unknown")
+        proj_name = k_info.get("Project", proj_src)
+        perusahaan_name = k_info.get("Perusahaan", "")
+
+        is_mpt05 = ("MPT05" in tl_name.upper()) or ("MPT05" in id_clean) or ("MPT05" in perusahaan_name.upper())
+        if not is_mpt05:
+            continue
+
+        pen_hari_ini = clean_numeric(r.get("Total Penambahan Hari Ini", 0))
+        rec_hari_ini = clean_numeric(r.get("Total Penerimaan Hari Ini", 0))
+        rec_rate = (rec_hari_ini / pen_hari_ini * 100.0) if pen_hari_ini > 0 else 0.0
+
+        tot_data_today = clean_numeric(r.get("Jumlah total data hari ini", 0))
+        jml_calls = clean_numeric(r.get("Jumlah Panggilan", 0))
+        jml_calls_success = clean_numeric(r.get("Jumlah Panggilan Berhasil", 0))
+        # Connected Rate diambil LANGSUNG dari kolom "Tingkat Keberhasilan Panggilan" (mis. "4.29%" -> 4.29)
+        if "Tingkat Keberhasilan Panggilan" in r.index and not pd.isna(r.get("Tingkat Keberhasilan Panggilan")):
+            connected_rate = clean_numeric(r.get("Tingkat Keberhasilan Panggilan", 0))
+        else:
+            connected_rate = (jml_calls_success / jml_calls * 100.0) if jml_calls > 0 else 0.0
+
+        work_time = clean_numeric(r.get("Waktu Kerja Rata-rata", 0))
+        jml_sms = clean_numeric(r.get("Jumlah SMS", 0))
+        waba_sent = clean_numeric(r.get("Jumlah Pengiriman Template WABA", 0))
+
+        agent_productivity_list.append({
+            "Project": proj_name,
+            "Bucket": bucket_name,
+            "Nama TL": tl_name,
+            "ID Agent": k_info.get("ID_Akun_Resmi", id_raw),
+            "Nama Agent": k_info.get("Nama_Orang_Resmi", nm_raw),
+            "Total_Data": tot_data_today,
+            "Calls": jml_calls,
+            "Calls_Success": jml_calls_success,
+            "Connected_Rate": connected_rate,
+            "Work_Time": work_time,
+            "SMS": jml_sms,
+            "WABA": waba_sent,
+            "Penambahan": pen_hari_ini,
+            "Penerimaan": rec_hari_ini,
+            "Rec_Rate": rec_rate,
+        })
+
+    return agent_productivity_list
+
+@heavy
 def compute_daily_agent_matrix(day_keys):
     """Recovery rate harian per agen MPT05 (kolom Tgl 1..N) + ranking interval kumulatif bulan berjalan."""
     per_agent = {}   # ag_key -> {"meta": {...}, "days": {day: [pen, rec]}}
@@ -1846,6 +2085,15 @@ def compute_daily_agent_matrix(day_keys):
         for i_r, (ag_key, _) in enumerate(lst):
             rank_map[ag_key] = (i_r + 1, len(lst))
 
+    # Rata-rata recovery rate per divisi per hari (semua agen kompetisi dengan penambahan > 0)
+    _acc = {}
+    for ag_key, ent in per_agent.items():
+        dk = (ent["meta"]["Project"], ent["meta"]["Bucket"])
+        for d_k, (pp, rr) in ent["days"].items():
+            if pp > 0:
+                _acc.setdefault(dk, {}).setdefault(d_k, []).append(rr / pp * 100.0)
+    div_avgs = {dk: {d_k: sum(v) / len(v) for d_k, v in dd.items()} for dk, dd in _acc.items()}
+
     rows = []
     for ag_key, ent in per_agent.items():
         m = ent["meta"]
@@ -1864,10 +2112,16 @@ def compute_daily_agent_matrix(day_keys):
             "Recovery Rate": f"{rate:.2f}%",
         }
         for d_k, (pp, rr) in ent["days"].items():
-            row[f"Tgl {d_k}"] = f"{(rr / pp * 100.0):.2f}%" if pp > 0 else "0.00%"
+            r_day = (rr / pp * 100.0) if pp > 0 else 0.0
+            txt_day = f"{r_day:.2f}%"
+            avg_day = div_avgs.get((m["Project"], m["Bucket"]), {}).get(d_k)
+            # Merah jika di bawah rata-rata divisinya pada hari tsb
+            if avg_day is not None and r_day < avg_day:
+                txt_day = f'<span style="color: #dc2626; font-weight: 700;">{txt_day}</span>'
+            row[f"Tgl {d_k}"] = txt_day
         rows.append(row)
     rows.sort(key=lambda r: (r["_div_ord"], -r["_rate_num"]))
-    return rows
+    return rows, div_avgs
 
 
 @heavy
@@ -1970,6 +2224,7 @@ div[class*="st-key-main_menu"] label:has(input:checked) p{color:#ffffff !importa
 </style>
 """, unsafe_allow_html=True)
 ACTIVE_TAB = st.radio("Menu", MAIN_TAB_LABELS, horizontal=True, key="main_menu", label_visibility="collapsed")
+show_flash()
 
 # Hari-hari yang punya file harian (bulan berjalan) + jumlah hari dalam bulan tsb (untuk kolom Tgl 1..akhir)
 sorted_day_keys_all = sorted(k for k in daily_absen_files_dict.keys() if isinstance(k, int))
@@ -2061,6 +2316,7 @@ if ACTIVE_TAB == tab_summary_weekly:
 
                         comp_rows.append({
                             "Perusahaan": comp_name,
+                            "Total Agent Active": ACTIVE_AGENT_COUNTS.get((normalize_clean(p_filt), normalize_clean(b_filt), str(comp_name).strip()), 0),
                             "_pen_num": pen_total,
                             "Total Penambahan (Monthly)": format_num(pen_total, is_currency=True),
                             "Total Penerimaan (Monthly)": format_num(rec_total, is_currency=True),
@@ -2115,7 +2371,7 @@ if ACTIVE_TAB == tab_summary_weekly:
 
                 st.markdown('<div class="section-banner-title">机构月度累计绩效 (Performa Gabungan Perusahaan)</div>', unsafe_allow_html=True)
                 if not comp_summary_df.empty:
-                    cols_c = ["Rank", "Perusahaan", "Total Penambahan (Monthly)", "Total Penerimaan (Monthly)", "Recovery Rate (Monthly)", "Gap (+1 Rank)", "Gap (Rank #1)"]
+                    cols_c = ["Rank", "Perusahaan", "Total Agent Active", "Total Penambahan (Monthly)", "Total Penerimaan (Monthly)", "Recovery Rate (Monthly)", "Gap (+1 Rank)", "Gap (Rank #1)"]
                     display_full_table(translate_columns(comp_summary_df[cols_c]))
                 else:
                     st.caption("Tidak ada data.")
@@ -2846,7 +3102,7 @@ if ACTIVE_TAB == tab_daily_agents:
     if not sorted_day_keys_all:
         st.info("Folder `rawdata/DailyRawdata_absen/` belum memiliki berkas harian bulan berjalan.")
     else:
-        agent_matrix_rows = compute_daily_agent_matrix(tuple(sorted_day_keys_all))
+        agent_matrix_rows, div_day_avgs = compute_daily_agent_matrix(tuple(sorted_day_keys_all))
         if not agent_matrix_rows:
             st.info("Belum ada data agen MPT05 pada file harian bulan berjalan.")
         else:
@@ -2865,7 +3121,17 @@ if ACTIVE_TAB == tab_daily_agents:
             df_dam[day_cols] = df_dam[day_cols].fillna("-")
             df_show = pd.concat([translate_columns(df_dam[base_cols].reset_index(drop=True)),
                                  df_dam[day_cols].reset_index(drop=True)], axis=1)
-            st.caption(f"{len(df_show)} agen MPT05 · {len(sorted_day_keys_all)} hari data (Tgl {min(sorted_day_keys_all)}–{max(sorted_day_keys_all)}).")
+            if sel_div_dam != "Semua Divisi":
+                avg_row = {c: "" for c in df_show.columns}
+                avg_row[df_show.columns[0]] = "AVG"
+                avg_row[df_show.columns[3]] = "Rata-rata Divisi"
+                for d_k, v_avg in div_day_avgs.get((_p, _b), {}).items():
+                    if f"Tgl {d_k}" in avg_row: avg_row[f"Tgl {d_k}"] = f"{v_avg:.2f}%"
+                for c in day_cols:
+                    if avg_row.get(c, "") == "": avg_row[c] = "-"
+                df_show = pd.concat([df_show, pd.DataFrame([avg_row])], ignore_index=True)
+            st.caption(f"{len(df_show)} baris · {len(sorted_day_keys_all)} hari data (Tgl {min(sorted_day_keys_all)}–{max(sorted_day_keys_all)}). "
+                       "Angka **merah** = recovery rate agen di hari itu di bawah rata-rata divisinya (rata-rata seluruh agen kompetisi di divisi yang sama).")
             display_full_table(df_show, highlight=False)
 
 if ACTIVE_TAB == tab_agent_senior:
@@ -3001,21 +3267,14 @@ if ACTIVE_TAB == tab_training:
     st.markdown("### 📅 **Schedule Training Team Leader ke Agent (Khusus MPT05)**")
     st.caption("Jadwal dan topik pembahasan training internal MPT05. Dilengkapi proteksi password untuk edit/tambah jadwal.")
 
+    persist_banner()
+
     def load_training_data():
-        if os.path.exists(TRAINING_FILE):
-            try:
-                with open(TRAINING_FILE, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                return []
-        return []
+        data = store_load("training_schedule.json", [])
+        return data if isinstance(data, list) else []
 
     def save_training_data(data_list):
-        try:
-            with open(TRAINING_FILE, "w", encoding="utf-8") as f:
-                json.dump(data_list, f, indent=4, ensure_ascii=False)
-        except Exception:
-            pass
+        return store_save("training_schedule.json", data_list)
 
     training_records = load_training_data()
 
@@ -3093,9 +3352,12 @@ if ACTIVE_TAB == tab_training:
                         else:
                             training_records.append(new_entry)
 
-                        save_training_data(training_records)
-                        st.success(f"Jadwal training untuk {tl_name_clean} berhasil disimpan!")
-                        st.rerun()
+                        ok_tr, msg_tr = save_training_data(training_records)
+                        if ok_tr:
+                            flash(f"Jadwal training untuk {tl_name_clean} berhasil disimpan! {msg_tr}", "success" if "SEMENTARA" not in msg_tr else "warning")
+                            st.rerun()
+                        else:
+                            st.error(msg_tr)
 
     records_map = {r.get("Nama Team Leader"): r for r in training_records}
     final_tr_rows = []
@@ -3131,6 +3393,7 @@ if ACTIVE_TAB == tab_productivity:
     if "target_unlocked" not in st.session_state:
         st.session_state["target_unlocked"] = False
 
+    persist_banner()
     with st.expander("🔒 **Pengaturan Target per Divisi / Bucket (Perlu Password untuk Mengubah)**", expanded=False):
         col_pwd, col_btn_lock, _ = st.columns([2, 1.2, 3])
         with col_pwd:
@@ -3152,20 +3415,25 @@ if ACTIVE_TAB == tab_productivity:
                     st.rerun()
 
         is_editable = st.session_state["target_unlocked"]
+        DEFAULT_TARGET = {"call": 300, "work": 8.0, "sms": 75, "waba": 0, "rec_rate": 15.0}
+        saved_targets = store_load("productivity_targets.json", {})
+        if not isinstance(saved_targets, dict): saved_targets = {}
+        tg_ver = hashlib.md5(json.dumps(saved_targets, sort_keys=True).encode()).hexdigest()[:6]
         target_configs = {}
         for b_name in TARGET_KEYS:
+            sv = {**DEFAULT_TARGET, **(saved_targets.get(b_name) or {})}
             st.markdown(f"**Divisi: `{b_name}`**")
             c1, c2, c3, c4, c5 = st.columns(5)
             with c1:
-                t_call = st.number_input("Target Call", min_value=0, value=300, step=10, key=f"t_call_{b_name}", disabled=not is_editable)
+                t_call = st.number_input("Target Call", min_value=0, value=int(sv["call"]), step=10, key=f"t_call_{b_name}_{tg_ver}", disabled=not is_editable)
             with c2:
-                t_work = st.number_input("Waktu Kerja (Jam)", min_value=0.0, value=8.0, step=0.5, key=f"t_work_{b_name}", disabled=not is_editable)
+                t_work = st.number_input("Waktu Kerja (Jam)", min_value=0.0, value=float(sv["work"]), step=0.5, key=f"t_work_{b_name}_{tg_ver}", disabled=not is_editable)
             with c3:
-                t_sms = st.number_input("Target SMS", min_value=0, value=75, step=5, key=f"t_sms_{b_name}", disabled=not is_editable)
+                t_sms = st.number_input("Target SMS", min_value=0, value=int(sv["sms"]), step=5, key=f"t_sms_{b_name}_{tg_ver}", disabled=not is_editable)
             with c4:
-                t_waba = st.number_input("Target WABA", min_value=0, value=0, step=5, key=f"t_waba_{b_name}", disabled=not is_editable)
+                t_waba = st.number_input("Target WABA", min_value=0, value=int(sv["waba"]), step=5, key=f"t_waba_{b_name}_{tg_ver}", disabled=not is_editable)
             with c5:
-                t_rec = st.number_input("Target Rec Rate (%)", min_value=0.0, max_value=100.0, value=15.0, step=1.0, key=f"t_rec_{b_name}", disabled=not is_editable)
+                t_rec = st.number_input("Target Rec Rate (%)", min_value=0.0, max_value=100.0, value=float(sv["rec_rate"]), step=1.0, key=f"t_rec_{b_name}_{tg_ver}", disabled=not is_editable)
 
             target_configs[b_name] = {
                 "call": t_call,
@@ -3176,79 +3444,22 @@ if ACTIVE_TAB == tab_productivity:
             }
             st.write("")
 
+        if is_editable:
+            if st.button("💾 Simpan Target (berlaku untuk semua pengguna)", key="btn_save_targets", type="primary"):
+                ok_t, msg_t = store_save("productivity_targets.json", target_configs)
+                if ok_t:
+                    flash(f"Target per divisi berhasil disimpan! {msg_t}", "success" if "SEMENTARA" not in msg_t else "warning")
+                    st.rerun()
+                else:
+                    st.error(msg_t)
+
     if not daily_files:
         st.warning("Belum ada file data harian (daily) di folder rawdata.")
     else:
-        daily_dfs_prod = []
-        for f in daily_files:
-            try:
-                df_temp = pd.read_excel(f)
-                df_temp.columns = [str(c).strip() for c in df_temp.columns]
-                fname = os.path.basename(f).upper()
-                df_temp["_source_project"] = "SK" if "SK" in fname else "LD"
-                daily_dfs_prod.append(df_temp)
-            except Exception:
-                pass
-
-        if not daily_dfs_prod:
+        agent_productivity_list = compute_productivity_rows(tuple(daily_files))
+        if agent_productivity_list is None:
             st.info("Tidak dapat memuat berkas daily.")
         else:
-            df_daily_raw = pd.concat(daily_dfs_prod, ignore_index=True)
-            agent_productivity_list = []
-            for _, r in df_daily_raw.iterrows():
-                id_raw = str(r.get("Nama Pengguna", "")).strip()
-                nm_raw = str(r.get("Nama", "")).strip()
-                proj_src = r.get("_source_project", "")
-                p_cat = "SK" if "SK" in proj_src else "LD"
-
-                id_clean = normalize_clean(id_raw)
-                nm_clean = normalize_clean(nm_raw)
-
-                k_info = karyawan_dict.get((id_clean, p_cat)) or karyawan_dict.get((nm_clean, p_cat)) or karyawan_dict.get((id_clean, proj_src)) or {}
-                tl_name = k_info.get("Nama TL", "Unknown")
-                bucket_name = k_info.get("Bucket", "Unknown")
-                proj_name = k_info.get("Project", proj_src)
-                perusahaan_name = k_info.get("Perusahaan", "")
-
-                is_mpt05 = ("MPT05" in tl_name.upper()) or ("MPT05" in id_clean) or ("MPT05" in perusahaan_name.upper())
-                if not is_mpt05:
-                    continue
-
-                pen_hari_ini = clean_numeric(r.get("Total Penambahan Hari Ini", 0))
-                rec_hari_ini = clean_numeric(r.get("Total Penerimaan Hari Ini", 0))
-                rec_rate = (rec_hari_ini / pen_hari_ini * 100.0) if pen_hari_ini > 0 else 0.0
-
-                tot_data_today = clean_numeric(r.get("Jumlah total data hari ini", 0))
-                jml_calls = clean_numeric(r.get("Jumlah Panggilan", 0))
-                jml_calls_success = clean_numeric(r.get("Jumlah Panggilan Berhasil", 0))
-                # Connected Rate diambil LANGSUNG dari kolom "Tingkat Keberhasilan Panggilan" (mis. "4.29%" -> 4.29)
-                if "Tingkat Keberhasilan Panggilan" in r.index and not pd.isna(r.get("Tingkat Keberhasilan Panggilan")):
-                    connected_rate = clean_numeric(r.get("Tingkat Keberhasilan Panggilan", 0))
-                else:
-                    connected_rate = (jml_calls_success / jml_calls * 100.0) if jml_calls > 0 else 0.0
-
-                work_time = clean_numeric(r.get("Waktu Kerja Rata-rata", 0))
-                jml_sms = clean_numeric(r.get("Jumlah SMS", 0))
-                waba_sent = clean_numeric(r.get("Jumlah Pengiriman Template WABA", 0))
-
-                agent_productivity_list.append({
-                    "Project": proj_name,
-                    "Bucket": bucket_name,
-                    "Nama TL": tl_name,
-                    "ID Agent": k_info.get("ID_Akun_Resmi", id_raw),
-                    "Nama Agent": k_info.get("Nama_Orang_Resmi", nm_raw),
-                    "Total_Data": tot_data_today,
-                    "Calls": jml_calls,
-                    "Calls_Success": jml_calls_success,
-                    "Connected_Rate": connected_rate,
-                    "Work_Time": work_time,
-                    "SMS": jml_sms,
-                    "WABA": waba_sent,
-                    "Penambahan": pen_hari_ini,
-                    "Penerimaan": rec_hari_ini,
-                    "Rec_Rate": rec_rate,
-                })
-
             df_prod_all = pd.DataFrame(agent_productivity_list)
             if df_prod_all.empty:
                 st.info("Tidak ada agen MPT05 yang ditemukan pada data harian hari ini.")
@@ -3717,21 +3928,14 @@ if ACTIVE_TAB == tab_template:
 
         st.markdown("---")
 
+        persist_banner()
+
         def load_templates():
-            if os.path.exists(TEMPLATE_FILE):
-                try:
-                    with open(TEMPLATE_FILE, "r", encoding="utf-8") as f:
-                        return json.load(f)
-                except Exception:
-                    return []
-            return []
+            data = store_load("template_penagihan.json", [])
+            return data if isinstance(data, list) else []
 
         def save_templates(data_list):
-            try:
-                with open(TEMPLATE_FILE, "w", encoding="utf-8") as f:
-                    json.dump(data_list, f, indent=4, ensure_ascii=False)
-            except Exception:
-                pass
+            return store_save("template_penagihan.json", data_list)
 
         templates_data = load_templates()
 
@@ -3773,9 +3977,12 @@ if ACTIVE_TAB == tab_template:
                         "tanggal": datetime.now().strftime("%Y-%m-%d %H:%M")
                     }
                     templates_data.append(new_tpl)
-                    save_templates(templates_data)
-                    st.success("Template berhasil disimpan!")
-                    st.rerun()
+                    ok_tp, msg_tp = save_templates(templates_data)
+                    if ok_tp:
+                        flash(f"Template berhasil disimpan! {msg_tp}", "success" if "SEMENTARA" not in msg_tp else "warning")
+                        st.rerun()
+                    else:
+                        st.error(msg_tp)
 
         def render_template_list(target_kategori):
             filtered = [t for t in templates_data if t.get("kategori") == target_kategori]
@@ -3817,9 +4024,12 @@ if ACTIVE_TAB == tab_template:
                         if target_row:
                             original_idx = target_row["_raw_index"]
                             templates_data.pop(original_idx)
-                            save_templates(templates_data)
-                            st.success(f"Template {del_num} berhasil dihapus!")
-                            st.rerun()
+                            ok_tp, msg_tp = save_templates(templates_data)
+                            if ok_tp:
+                                flash(f"Template {del_num} berhasil dihapus! {msg_tp}", "success" if "SEMENTARA" not in msg_tp else "warning")
+                                st.rerun()
+                            else:
+                                st.error(msg_tp)
                     else:
                         st.error("Password Hapus salah!")
 
