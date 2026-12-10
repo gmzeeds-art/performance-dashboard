@@ -21,7 +21,7 @@
     "rec_rate": 30.0
   },
   "S1 - LD-BA": {
-    "call": 300,
+    "call": 200,
     "work": 8.0,
     "sms": 100,
     "waba": 20,
