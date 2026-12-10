@@ -23,8 +23,8 @@
   "S1 - LD-BA": {
     "call": 300,
     "work": 8.0,
-    "sms": 75,
-    "waba": 0,
+    "sms": 100,
+    "waba": 20,
     "rec_rate": 15.0
   },
   "S0 - LD": {
