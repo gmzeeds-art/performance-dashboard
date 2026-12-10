@@ -16,7 +16,7 @@
   "S1 - LD": {
     "call": 300,
     "work": 8.0,
-    "sms": 80,
+    "sms": 150,
     "waba": 20,
     "rec_rate": 30.0
   },
@@ -30,7 +30,7 @@
   "S0 - LD": {
     "call": 300,
     "work": 8.0,
-    "sms": 75,
+    "sms": 70,
     "waba": 0,
     "rec_rate": 20.0
   },
