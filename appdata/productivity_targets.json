@@ -31,8 +31,8 @@
     "call": 300,
     "work": 8.0,
     "sms": 70,
-    "waba": 0,
-    "rec_rate": 20.0
+    "waba": 20,
+    "rec_rate": 25.0
   },
   "C - LD-C": {
     "call": 300,
