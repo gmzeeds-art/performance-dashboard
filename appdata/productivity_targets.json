@@ -3,8 +3,8 @@
     "call": 300,
     "work": 8.0,
     "sms": 100,
-    "waba": 10,
-    "rec_rate": 15.0
+    "waba": 20,
+    "rec_rate": 35.0
   },
   "S1 - SK": {
     "call": 300,
