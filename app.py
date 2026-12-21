@@ -2207,10 +2207,11 @@ MAIN_TAB_LABELS = [
     "Track Record Performance TL",
     "Track Record Performance Gabungan",
     "Template Penagihan",
+    "Filter Data",
 ]
 (tab_summary_weekly, tab_team_perf, tab_daily_perf, tab_daily_agents, tab_agent_senior, tab_agent_junior,
  tab_agent_comp, tab_training, tab_productivity, tab_wl, tab_track_agent, tab_track_tl, tab_track_comp,
- tab_template) = MAIN_TAB_LABELS
+ tab_template, tab_filter) = MAIN_TAB_LABELS
 
 # Menu utama ala tab, TETAPI hanya isi menu yang dipilih yang dijalankan (jauh lebih ringan
 # daripada st.tabs yang mengeksekusi seluruh tab pada setiap interaksi).
@@ -4040,3 +4041,152 @@ if ACTIVE_TAB == tab_template:
         with sub_tpl_2:
             st.markdown("#### **Daftar Template Lainnya**")
             render_template_list("Lainnya")
+
+if ACTIVE_TAB == tab_filter:
+    st.markdown("### **Filter Data (Hapus yang tidak perlu)**")
+    st.caption("copy dan paste hasil data yang sudah kalian cari di box dibawah ini, lalu klik tombol 'Proses & Filter'. Hasilnya akan muncul di bawahnya dan siap untuk dicopy.")
+
+    st.session_state.setdefault("filter_run_count", 0)
+    st.session_state.setdefault("filter_result_text", "")
+    st.session_state.setdefault("filter_result_count", 0)
+
+    raw_input = st.text_area(
+        "Paste data di sini:",
+        height=260,
+        placeholder="Paste teks data Anda di sini...",
+        key="filter_raw_input",
+    )
+
+    if st.button("Proses & Filter", type="primary"):
+        if not raw_input.strip():
+            st.warning("Silakan paste data terlebih dahulu.")
+        else:
+            def _clean_label_line(line):
+                return re.sub(r"^[^\w]+", "", line).strip()
+
+            lines = [ln.strip() for ln in raw_input.splitlines() if ln.strip()]
+            entries = []
+            current = {}
+            in_alamat_block = False
+
+            for ln in lines:
+                if re.match(r"^(#\d+|👤\s*Anggota\s*\d+|---\s*KEPALA KELUARGA\s*---|---\s*ANGGOTA)", ln, re.I):
+                    if current.get("nama") or current.get("hub") or current.get("kerja") or current.get("alamat_parts"):
+                        entries.append(current)
+                    current = {}
+                    in_alamat_block = False
+                    continue
+
+                if re.match(r"^[═─\-]{5,}$", ln):
+                    in_alamat_block = False
+                    continue
+
+                if "═══ ALAMAT ═══" in ln.upper():
+                    in_alamat_block = True
+                    continue
+
+                clean_ln = _clean_label_line(ln)
+
+                if in_alamat_block:
+                    if ":" not in clean_ln:
+                        current.setdefault("alamat_parts", []).append(ln)
+                        continue
+                    else:
+                        in_alamat_block = False
+
+                if ":" not in clean_ln:
+                    continue
+
+                key, val = clean_ln.split(":", 1)
+                k = key.strip().upper()
+                v = val.strip()
+
+                if any(skip in k for skip in ["NIK", "NO KK", "NO. KK", "AGAMA", "DARAH", "TTL", "LAHIR", "DIDIK", "PENDIDIKAN", "STATUS", "NIKAH", "IBU", "AYAH", "JK", "JENIS KELAMIN", "JUMLAH ANGGOTA", "HALAMAN", "SUMBER"]):
+                    continue
+
+                if k == "NAMA":
+                    if current.get("nama"):
+                        entries.append(current)
+                        current = {}
+                        in_alamat_block = False
+                    current["nama"] = v
+                elif k in ("HUB", "HUB KELUARGA", "HUBUNGAN KELUARGA"):
+                    current["hub"] = v
+                elif k in ("KERJA", "PEKERJAAN"):
+                    current["kerja"] = v
+                elif k in ("ALAMAT LENGKAP", "ALAMAT", "KEL/KEC", "KOTA/PROV", "KECAMATAN", "KOTA", "PROVINSI"):
+                    if v and v != "-":
+                        current.setdefault("alamat_parts", []).append(v)
+
+            if current.get("nama") or current.get("hub") or current.get("kerja") or current.get("alamat_parts"):
+                entries.append(current)
+
+            if not entries:
+                st.session_state["filter_result_text"] = ""
+                st.session_state["filter_result_count"] = 0
+                st.info("Tidak ada data yang cocok ditemukan.")
+            else:
+                hasil_blocks = []
+                for idx, e in enumerate(entries, 1):
+                    alamat_str = ", ".join(dict.fromkeys(e.get("alamat_parts", []))) or "-"
+                    block = (
+                        f"Nama   : {e.get('nama', '-')}\n"
+                        f"Hub    : {e.get('hub', '-')}\n"
+                        f"Kerja  : {e.get('kerja', '-')}\n"
+                        f"Alamat : {alamat_str}"
+                    )
+                    if len(entries) > 1:
+                        block = f"#{idx}\n" + block
+                    hasil_blocks.append(block)
+
+                st.session_state["filter_result_text"] = "\n\n".join(hasil_blocks)
+                st.session_state["filter_result_count"] = len(entries)
+                st.session_state["filter_run_count"] += 1
+
+    if st.session_state["filter_result_count"] > 0:
+        import streamlit.components.v1 as components
+
+        st.success(f"Berhasil memfilter {st.session_state['filter_result_count']} data.")
+        st.text_area(
+            "Hasil (siap copy):",
+            value=st.session_state["filter_result_text"],
+            height=280,
+            key=f"filter_output_{st.session_state['filter_run_count']}",
+        )
+
+        payload_json = json.dumps(st.session_state["filter_result_text"])
+        components.html(
+            f"""
+            <div style="display:flex;align-items:center;gap:10px;font-family:'Plus Jakarta Sans',sans-serif;">
+                <button id="btnCopyFilter" onclick="copyFilterText()" style="
+                    background:#0f172a;color:#ffffff;border:none;border-radius:6px;
+                    padding:8px 16px;font-size:0.85rem;font-weight:600;cursor:pointer;">
+                    📋 Copy Hasil
+                </button>
+                <span id="copyStatus" style="font-size:0.83rem;color:#059669;font-weight:600;"></span>
+            </div>
+            <script>
+                const filterText = {payload_json};
+                function copyFilterText() {{
+                    const statusEl = document.getElementById("copyStatus");
+                    if (navigator.clipboard && navigator.clipboard.writeText) {{
+                        navigator.clipboard.writeText(filterText).then(() => {{
+                            statusEl.textContent = "✅ Tersalin ke clipboard!";
+                        }}).catch(() => fallbackCopy(statusEl));
+                    }} else {{
+                        fallbackCopy(statusEl);
+                    }}
+                }}
+                function fallbackCopy(statusEl) {{
+                    const ta = document.createElement("textarea");
+                    ta.value = filterText;
+                    document.body.appendChild(ta);
+                    ta.select();
+                    document.execCommand("copy");
+                    document.body.removeChild(ta);
+                    statusEl.textContent = "✅ Tersalin ke clipboard!";
+                }}
+            </script>
+            """,
+            height=46,
+        )
