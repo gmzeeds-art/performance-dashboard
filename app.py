@@ -397,6 +397,7 @@ HEADER_TRANSLATIONS = {
     "Nama Pengguna": "Nama Pengguna<br>(用户名)",
     "Perusahaan": "Perusahaan<br>(公司)",
     "Total Agent Active": "Total Agent Active<br>(在职坐席数)",
+    "Agent Online": "Agent Online<br>(今日在线坐席)",
     "Vendor": "Vendor / Perusahaan<br>(机构公司)",
     "Status Kerja": "Status Kerja<br>(工作状态)",
     "Hari Kerja": "Hari Kerja<br>(出勤天数)",
@@ -1012,11 +1013,26 @@ def compute_daily_comp_maps(daily_files):
                     daily_tl_map.setdefault(k_tl, {"pen": 0.0, "rec": 0.0})
                     daily_tl_map[k_tl]["pen"] += pen_d
                     daily_tl_map[k_tl]["rec"] += rec_d
+                    # Online = sudah ada waktu kerja atau panggilan hari ini (satu agen dihitung sekali)
+                    daily_tl_map[k_tl].setdefault("online", set())
+                    if (clean_numeric(r.get("Waktu Kerja Rata-rata", 0)) > 0
+                            or clean_numeric(r.get("Jumlah Panggilan", 0)) > 0):
+                        daily_tl_map[k_tl]["online"].add(acc_k)
         except Exception:
             pass
     return daily_comp_map, daily_tl_map
 
 daily_comp_map, daily_tl_map = compute_daily_comp_maps(daily_files)
+
+def daily_file_time(project):
+    """Waktu data harian dari nama file, mis. workStatistics_LD_2027-01-02_13_59_29.xlsx."""
+    tag = "SK" if project == "SK" else "LD"
+    for f in daily_files:
+        name = os.path.basename(f)
+        m = re.search(r"(\d{4}-\d{2}-\d{2})_(\d{2})_(\d{2})_\d{2}", name)
+        if m and tag in name.upper():
+            return f"{m.group(1)} {m.group(2)}:{m.group(3)}"
+    return ""
 
 def add_daily_only_teams(df_m):
     """Tim yang sudah ada di file harian (workStatistics) tetapi belum ada di file Bulanan (mis. tim baru)
@@ -2455,6 +2471,7 @@ if ACTIVE_TAB == tab_summary_weekly:
                         if d_pen > 0:
                             tl_d_rows.append({
                                 "Nama TL": tl_name,
+                                "Agent Online": len(d_tl.get("online", ())),
                                 "_daily_pen": d_pen,
                                 "Penambahan (Hari Ini)": format_num(d_pen, is_currency=True),
                                 "Penerimaan (Hari Ini)": format_num(d_rec, is_currency=True),
@@ -2479,7 +2496,7 @@ if ACTIVE_TAB == tab_summary_weekly:
                         df_tl_d_temp["Rank"] = [f"#{i+1}" for i in range(len(df_tl_d_temp))]
                         df_tl_d_temp["Gap"] = gaps_pct_d
                         df_tl_d_temp["Gap Amount"] = gaps_amt_d
-                        cols_tl_d = ["Rank", "Nama TL", "Penambahan (Hari Ini)", "Penerimaan (Hari Ini)", "Recovery Rate (Hari Ini)", "Gap", "Gap Amount"]
+                        cols_tl_d = ["Rank", "Nama TL", "Agent Online", "Penambahan (Hari Ini)", "Penerimaan (Hari Ini)", "Recovery Rate (Hari Ini)", "Gap", "Gap Amount"]
                         df_tl_daily = df_tl_d_temp[cols_tl_d]
 
                 col_r2_left, col_r2_right = st.columns([1, 1], gap="small")
@@ -2494,6 +2511,9 @@ if ACTIVE_TAB == tab_summary_weekly:
                 with col_r2_right:
                     st.markdown('<div class="section-banner-title daily">组长今日实时绩效 (Performa TL Daily)</div>', unsafe_allow_html=True)
                     if not df_tl_daily.empty:
+                        jam = daily_file_time(p_filt)
+                        if jam:
+                            st.caption(f"Data per {jam}. Agent Online = sudah ada waktu kerja atau panggilan hari ini.")
                         display_full_table(translate_columns(df_tl_daily))
                     else:
                         st.caption("Belum ada data setoran harian hari ini.")
