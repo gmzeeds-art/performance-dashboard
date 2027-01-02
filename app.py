@@ -2490,7 +2490,7 @@ if ACTIVE_TAB == tab_summary_weekly:
                         df_tl_d_temp["Rank"] = [f"#{i+1}" for i in range(len(df_tl_d_temp))]
                         df_tl_d_temp["Gap"] = gaps_pct_d
                         df_tl_d_temp["Gap Amount"] = gaps_amt_d
-                        cols_tl_d = ["Rank", "Nama TL", "Agent Online", "Penambahan (Hari Ini)", "Average Distribution", "Penerimaan (Hari Ini)", "Recovery Rate (Hari Ini)", "Gap", "Gap Amount"]
+                        cols_tl_d = ["Rank", "Nama TL", "Agent Online", "Average Distribution","Penambahan (Hari Ini)", "Penerimaan (Hari Ini)", "Recovery Rate (Hari Ini)", "Gap", "Gap Amount"]
                         df_tl_daily = df_tl_d_temp[cols_tl_d]
 
                 col_r2_left, col_r2_right = st.columns([1, 1], gap="small")
